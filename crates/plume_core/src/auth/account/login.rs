@@ -6,7 +6,7 @@ use srp::groups::G2048;
 
 use crate::Error;
 
-use crate::auth::account::{check_error, parse_response};
+use crate::auth::account::{check_error, parse_response, send_retrying};
 use crate::auth::anisette_data::AnisetteData;
 use crate::auth::{
     Account, ChallengeRequest, ChallengeRequestBody, GSA_ENDPOINT, InitRequest, InitRequestBody,
@@ -188,15 +188,15 @@ impl Account {
         let mut buffer = Vec::new();
         plist::to_writer_xml(&mut buffer, &init_packet)?;
 
-        let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers.clone())
-            .body(buffer)
-            .send()
-            .await;
+        let res = send_retrying(
+            self.client
+                .post(GSA_ENDPOINT)
+                .headers(gsa_headers.clone())
+                .body(buffer)
+        )
+        .await;
 
-        let res = parse_response(res).await?;
+        let res = parse_response("sign-in step 1", res).await?;
         check_error(&res)?;
 
         let salt = res.get("s").unwrap().as_data().unwrap();
@@ -236,15 +236,15 @@ impl Account {
 
         gsa_headers.insert("Connection", HeaderValue::from_static("close"));
 
-        let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers)
-            .body(buffer)
-            .send()
-            .await;
+        let res = send_retrying(
+            self.client
+                .post(GSA_ENDPOINT)
+                .headers(gsa_headers)
+                .body(buffer)
+        )
+        .await;
 
-        let res = parse_response(res).await?;
+        let res = parse_response("sign-in step 2", res).await?;
         check_error(&res)?;
 
         let m2 = res.get("M2").unwrap().as_data().unwrap();

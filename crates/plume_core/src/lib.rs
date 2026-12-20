@@ -29,10 +29,11 @@ pub enum Error {
     /// We don't print out the response content because it generally does not matter too much,
     /// and if we display this in a menu then it will probably be way too big.
     /// I leave it in for ease of debugging.
-    #[error("HTTP request error {status} attempting to connect to {url}")]
+    #[error("HTTP request error {status} attempting to connect to {url} ({step})")]
     GeneralHttpError {
         url: String,
         status: u16,
+        step: &'static str,
         // body: String,
     },
     #[error("Request to developer session failed")]

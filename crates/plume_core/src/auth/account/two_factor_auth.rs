@@ -4,18 +4,19 @@ use crate::Error;
 use base64::{Engine, engine::general_purpose};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
+use super::send_retrying;
 use crate::auth::{Account, AuthenticationExtras, LoginState, PhoneNumber, VerifyBody, VerifyCode};
 
 impl Account {
     pub async fn send_2fa_to_devices(&self) -> Result<LoginState, Error> {
         let headers = self.build_2fa_headers(false).await;
 
-        let res = self
-            .client
-            .get("https://gsa.apple.com/auth/verify/trusteddevice")
-            .headers(headers)
-            .send()
-            .await?;
+        let res = send_retrying(
+            self.client
+                .get("https://gsa.apple.com/auth/verify/trusteddevice")
+                .headers(headers)
+        )
+        .await?;
 
         let status_code = res.status();
 
@@ -38,13 +39,13 @@ impl Account {
             security_code: None,
         };
 
-        let res = self
-            .client
-            .put("https://gsa.apple.com/auth/verify/phone")
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await?;
+        let res = send_retrying(
+            self.client
+                .put("https://gsa.apple.com/auth/verify/phone")
+                .headers(headers)
+                .json(&body)
+        )
+        .await?;
 
         let status_code = res.status();
 
@@ -61,13 +62,13 @@ impl Account {
     pub async fn get_auth_extras(&self) -> Result<AuthenticationExtras, Error> {
         let headers = self.build_2fa_headers(true);
 
-        let req = self
-            .client
-            .get("https://gsa.apple.com/auth")
-            .headers(headers.await)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
+        let req = send_retrying(
+            self.client
+                .get("https://gsa.apple.com/auth")
+                .headers(headers.await)
+                .header("Accept", "application/json")
+        )
+        .await?;
         let status = req.status().as_u16();
         let mut new_state = req.json::<AuthenticationExtras>().await?;
         if status == 201 {
@@ -85,16 +86,16 @@ impl Account {
 
     pub async fn verify_2fa(&self, code: String) -> Result<LoginState, Error> {
         let headers = self.build_2fa_headers(false);
-        let res = self
-            .client
-            .get("https://gsa.apple.com/grandslam/GsService2/validate")
-            .headers(headers.await)
-            .header(
-                HeaderName::from_str("security-code").unwrap(),
-                HeaderValue::from_str(&code).unwrap(),
-            )
-            .send()
-            .await?;
+        let res = send_retrying(
+            self.client
+                .get("https://gsa.apple.com/grandslam/GsService2/validate")
+                .headers(headers.await)
+                .header(
+                    HeaderName::from_str("security-code").unwrap(),
+                    HeaderValue::from_str(&code).unwrap(),
+                )
+        )
+        .await?;
 
         let res: plist::Dictionary = plist::from_bytes(res.text().await?.as_bytes())?;
 
@@ -110,13 +111,13 @@ impl Account {
     ) -> Result<LoginState, Error> {
         let headers = self.build_2fa_headers(true).await;
         body.security_code = Some(VerifyCode { code });
-        let res = self
-            .client
-            .post("https://gsa.apple.com/auth/verify/phone/securitycode")
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await?;
+        let res = send_retrying(
+            self.client
+                .post("https://gsa.apple.com/auth/verify/phone/securitycode")
+                .headers(headers)
+                .json(&body)
+        )
+        .await?;
 
         let status_code = res.status();
 

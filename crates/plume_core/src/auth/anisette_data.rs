@@ -5,9 +5,12 @@ use omnisette::{AnisetteConfiguration, AnisetteHeaders};
 
 use crate::Error;
 
+const DEFAULT_USER_AGENT: &str = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0";
+
 #[derive(Debug, Clone)]
 pub struct AnisetteData {
     pub base_headers: HashMap<String, String>,
+    pub user_agent: String,
     pub generated_at: SystemTime,
     pub config: AnisetteConfiguration,
 }
@@ -15,10 +18,14 @@ pub struct AnisetteData {
 impl AnisetteData {
     pub async fn new(config: AnisetteConfiguration) -> Result<Self, Error> {
         let mut b = AnisetteHeaders::get_anisette_headers_provider(config.clone())?;
-        let base_headers = b.provider.get_authentication_headers().await?;
+        let mut base_headers = b.provider.get_authentication_headers().await?;
+        let user_agent = base_headers
+            .remove("User-Agent")
+            .unwrap_or_else(|| DEFAULT_USER_AGENT.to_string());
 
         Ok(AnisetteData {
             base_headers,
+            user_agent,
             generated_at: SystemTime::now(),
             config,
         })

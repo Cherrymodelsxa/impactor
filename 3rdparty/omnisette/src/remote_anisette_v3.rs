@@ -17,7 +17,10 @@ use std::fmt::Write;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
-use crate::{AnisetteError, anisette_headers_provider::AnisetteHeadersProvider};
+use crate::{
+    AnisetteError, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT,
+    anisette_headers_provider::AnisetteHeadersProvider,
+};
 
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
     plist_to_buf(value).map(|val| String::from_utf8(val).unwrap())
@@ -142,6 +145,7 @@ pub struct AnisetteData {
     one_time_password: String,
     routing_info: String,
     device_description: String,
+    user_agent: String,
     local_user_id: String,
     device_unique_identifier: String,
 }
@@ -171,9 +175,24 @@ impl AnisetteData {
                     "X-Mme-Client-Info".to_string(),
                     self.device_description.clone(),
                 ),
+                ("User-Agent".to_string(), self.user_agent.clone()),
             ]
             .into_iter(),
         )
+    }
+}
+
+/// Old Mac OS X (10.12.6: 403 on the 2FA endpoints) or an OS written "macOS" (503 on SRP login).
+fn is_refused_mac(client_info: &str) -> bool {
+    let mut os = client_info.split('<').nth(2).unwrap_or("").split(';');
+    match os.next() {
+        Some("macOS") => true,
+        Some("Mac OS X") => os
+            .next()
+            .and_then(|version| version.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major < 11),
+        _ => false,
     }
 }
 
@@ -188,12 +207,22 @@ impl AnisetteClient {
     pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
         let path = format!("{}/v3/client_info", url);
         let http_client = make_reqwest()?;
-        let client_info = http_client
+        let mut client_info = http_client
             .get(path)
             .send()
             .await?
             .json::<AnisetteClientInfo>()
             .await?;
+        if is_refused_mac(&client_info.client_info) {
+            debug!(
+                "Anisette server reports {}, presenting a current Mac instead",
+                client_info.client_info
+            );
+            client_info = AnisetteClientInfo {
+                client_info: CURRENT_MAC_CLIENT_INFO.to_string(),
+                user_agent: CURRENT_MAC_USER_AGENT.to_string(),
+            };
+        }
         Ok(AnisetteClient { client_info, url })
     }
 
@@ -275,6 +304,7 @@ impl AnisetteClient {
                 one_time_password,
                 routing_info,
                 device_description: self.client_info.client_info.clone(),
+                user_agent: self.client_info.user_agent.clone(),
                 local_user_id: encode_hex(&state.md_lu()),
                 device_unique_identifier: state.device_id(),
             }),

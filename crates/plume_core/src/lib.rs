@@ -88,6 +88,9 @@ pub fn client() -> Result<reqwest::Client, Error> {
         // .danger_accept_invalid_certs(true)
         .http1_title_case_headers()
         .connection_verbose(true)
+        // Apple's login endpoint answers 503 from about the third request on a connection, and keeps
+        // doing so on that connection: open a new one for every request.
+        .pool_max_idle_per_host(0)
         .build()?;
 
     Ok(client)

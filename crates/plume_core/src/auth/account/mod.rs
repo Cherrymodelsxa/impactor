@@ -11,13 +11,15 @@ use srp::ClientVerifier;
 
 use crate::Error;
 
-/// Apple's login servers answer 503 to a share of perfectly valid requests (about 1 in 8 on
-/// 20 Dec 2026), before looking at them, and one sign-in needs several requests in a row.
-const MAX_RETRIES_503: u32 = 6;
+/// Apple limits how fast login requests may come and answers 503 beyond that. `crate::client` opens
+/// a connection per request, so waiting a little and trying again gets through. The total has to stay
+/// under 30 s: the anisette data sent along is used for at most 90 s and may be 60 s old already.
+const MAX_RETRIES_503: u32 = 7;
+const RETRY_DELAY_503: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Send a login request, trying again when Apple answers 503.
 pub async fn send_retrying(req: RequestBuilder) -> Result<Response, reqwest::Error> {
-    send_retrying_with(req, std::time::Duration::from_secs(1)).await
+    send_retrying_with(req, RETRY_DELAY_503).await
 }
 
 async fn send_retrying_with(
@@ -33,7 +35,7 @@ async fn send_retrying_with(
             return Ok(res);
         }
         log::warn!("Apple answered 503, retry {attempt}/{MAX_RETRIES_503}");
-        tokio::time::sleep(delay * attempt.min(3)).await;
+        tokio::time::sleep(delay).await;
     }
     req.send().await
 }
@@ -103,69 +105,78 @@ pub fn create_session_key(usr: &ClientVerifier<Sha256>, name: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// Local server answering 503 `failures` times, then 200. Returns the final status and the hit count.
-    fn run(failures: u32) -> (u16, u32) {
+    /// Stand-in for Apple: the first `failures` connections only get 503, and on any connection
+    /// the second request onwards gets 503 too. Connections are kept open.
+    fn server(failures: u32) -> (String, Arc<AtomicU32>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicU32::new(0));
+        let counter = requests.clone();
+        std::thread::spawn(move || {
+            for (connection, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    let mut on_this_connection = 0;
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        // The body must be sent again in full on every try.
+                        if !request.ends_with(b"login-body") {
+                            continue;
+                        }
+                        request.clear();
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let ok = connection as u32 >= failures && on_this_connection == 0;
+                        on_this_connection += 1;
+                        let status = if ok { "200 OK" } else { "503 Service Temporarily Unavailable" };
+                        write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    /// Send `count` login requests in a row with the app's own client.
+    fn run(failures: u32, count: u32) -> (Vec<u16>, u32) {
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let hits = Arc::new(AtomicU32::new(0));
-        let server_hits = hits.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0u8; 1024];
-                // The body must be sent again in full on every try.
-                while !request.ends_with(b"login-body") {
-                    let n = stream.read(&mut buf).unwrap();
-                    assert!(n > 0, "request without its body");
-                    request.extend_from_slice(&buf[..n]);
-                }
-                let hit = server_hits.fetch_add(1, Ordering::SeqCst);
-                let status = if hit < failures {
-                    "503 Service Temporarily Unavailable"
-                } else {
-                    "200 OK"
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
+        let (url, requests) = server(failures);
+        let statuses = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let client = crate::client().unwrap();
+            let mut statuses = Vec::new();
+            for _ in 0..count {
+                let req = client.post(&url).body("login-body");
+                let res = send_retrying_with(req, std::time::Duration::from_millis(1)).await;
+                statuses.push(res.unwrap().status().as_u16());
             }
+            statuses
         });
-        let status = tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let req = reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .post(url)
-                .body("login-body");
-            send_retrying_with(req, std::time::Duration::from_millis(1))
-                .await
-                .unwrap()
-                .status()
-        });
-        (status.as_u16(), hits.load(Ordering::SeqCst))
+        (statuses, requests.load(Ordering::SeqCst))
     }
 
     #[test]
-    fn no_retry_when_apple_answers() {
-        assert_eq!(run(0), (200, 1));
+    fn every_request_gets_its_own_connection() {
+        assert_eq!(run(0, 5), (vec![200; 5], 5));
     }
 
     #[test]
     fn retries_after_503() {
-        assert_eq!(run(3), (200, 4));
+        assert_eq!(run(3, 1), (vec![200], 4));
     }
 
     #[test]
     fn gives_up_after_the_limit() {
-        assert_eq!(run(u32::MAX), (503, MAX_RETRIES_503 + 1));
+        assert_eq!(run(u32::MAX, 1), (vec![503], MAX_RETRIES_503 + 1));
     }
 }

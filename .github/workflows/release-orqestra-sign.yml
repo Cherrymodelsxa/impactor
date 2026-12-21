@@ -1,0 +1,67 @@
+name: Release orqestra-sign
+
+# Signeur d'Orqestra (plumesign de cette copie) : sur un tag orq-sign-v*, construit Windows x86_64
+# et macOS arm64, puis publie une release avec les deux binaires et leurs empreintes SHA-256.
+# L'application de bureau Orqestra les télécharge à une version et une empreinte FIGÉES.
+on:
+  push:
+    tags:
+      - "orq-sign-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 nasm
+      - run: |
+          cargo build --locked --release --target x86_64-pc-windows-gnu -p plumesign
+          mkdir -p out
+          cp target/x86_64-pc-windows-gnu/release/plumesign.exe out/orqestra-sign-windows-x86_64.exe
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: orqestra-sign-windows
+          path: out/*
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: |
+          cargo build --locked --release --target aarch64-apple-darwin -p plumesign
+          mkdir -p out
+          cp target/aarch64-apple-darwin/release/plumesign out/orqestra-sign-macos-arm64
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: orqestra-sign-macos
+          path: out/*
+
+  release:
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # 8.0.1
+        with:
+          path: out
+          merge-multiple: true
+      - run: |
+          cd out
+          sha256sum orqestra-sign-* > SHA256SUMS
+          cat SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" \
+            --title "orqestra-sign ${GITHUB_REF_NAME#orq-sign-v}" \
+            --notes "Signeur d'Orqestra : plumesign de cette copie (correctifs 503, .xctest signé, dossier propre, lignes ORQ:)."

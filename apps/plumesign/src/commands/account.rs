@@ -30,6 +30,8 @@ pub enum AccountCommands {
     Switch(SwitchArgs),
     /// List certificates for a team
     Certificates(CertificatesArgs),
+    /// Revoke ONE development certificate, named by its serial number (apps signed with it stop opening)
+    RevokeCertificate(RevokeCertificateArgs),
     /// List devices registered to the account
     Devices(DevicesArgs),
     /// Register a new device
@@ -57,6 +59,16 @@ pub struct CertificatesArgs {
     /// Filter by certificate type (development, distribution)
     #[arg(long = "type", value_name = "TYPE")]
     pub cert_type: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RevokeCertificateArgs {
+    /// Team ID owning the certificate
+    #[arg(short = 't', long = "team", value_name = "TEAM_ID")]
+    pub team_id: Option<String>,
+    /// Serial number, exactly as `account certificates` shows it
+    #[arg(long = "serial", value_name = "SERIAL", required = true)]
+    pub serial: String,
 }
 
 #[derive(Debug, Args)]
@@ -103,6 +115,7 @@ pub async fn execute(args: AccountArgs) -> Result<()> {
         AccountCommands::List => list_accounts().await,
         AccountCommands::Switch(switch_args) => switch_account(switch_args).await,
         AccountCommands::Certificates(cert_args) => certificates(cert_args).await,
+        AccountCommands::RevokeCertificate(revoke_args) => revoke_certificate(revoke_args).await,
         AccountCommands::Devices(device_args) => devices(device_args).await,
         AccountCommands::RegisterDevice(register_args) => register_device(register_args).await,
         AccountCommands::AppIds(app_id_args) => app_ids(app_id_args).await,
@@ -261,6 +274,29 @@ async fn certificates(args: CertificatesArgs) -> Result<()> {
     let p = session.qh_list_certs(&team_id).await?.certificates;
 
     log::info!("{:#?}", p);
+
+    Ok(())
+}
+
+async fn revoke_certificate(args: RevokeCertificateArgs) -> Result<()> {
+    let session = get_authenticated_account().await?;
+
+    let team_id = if args.team_id.is_none() {
+        teams(&session).await?
+    } else {
+        args.team_id.unwrap()
+    };
+
+    // Only a certificate that is listed on this team, matched exactly: never a guess.
+    let serial = args.serial.trim().to_string();
+    let certs = session.qh_list_certs(&team_id).await?.certificates;
+    if !certs.iter().any(|c| c.serial_number == serial) {
+        return Err(anyhow::anyhow!("No certificate with serial number {} on team {}", serial, team_id));
+    }
+
+    session.qh_revoke_cert(&team_id, &serial).await?;
+    log::warn!("Revoked certificate with serial number {}", serial);
+    println!("ORQ:revoked {}", serial);
 
     Ok(())
 }

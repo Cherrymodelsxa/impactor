@@ -47,6 +47,10 @@ pub struct SignArgs {
     /// Device UDID to register and install to (will prompt if not provided)
     #[arg(long, value_name = "UDID")]
     pub udid: Option<String>,
+    /// Allow revoking an existing certificate when the account has reached Apple's limit
+    /// (free accounts: 2). Without it the signer stops and prints `ORQ:cert-limit`.
+    #[arg(long = "allow-cert-reset")]
+    pub allow_cert_reset: bool,
     /// Output path for signed .ipa (only for .ipa input)
     #[arg(long, short, value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
@@ -85,39 +89,7 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         (bundle, Some(pkg))
     };
 
-    let (mut signer, team_id_opt) = if let Some(ref pem_files) = args.pem_files {
-        let cert_identity = CertificateIdentity::new_with_paths(Some(pem_files.clone())).await?;
-
-        options.mode = SignerMode::Pem;
-        (Signer::new(Some(cert_identity), options), None)
-    } else if args.apple_id {
-        let session = get_authenticated_account().await?;
-        let team_id = teams(&session).await?;
-        let cert_identity = CertificateIdentity::new_with_session(
-            &session,
-            get_data_path(),
-            None,
-            &team_id,
-            false,
-            None,
-        )
-        .await?;
-
-        options.mode = SignerMode::Pem;
-        (
-            Signer::new(Some(cert_identity), options),
-            Some((session, team_id)),
-        )
-    } else {
-        options.mode = SignerMode::Adhoc;
-        (Signer::new(None, options), None)
-    };
-
-    if let Some(provision_path) = args.provisioning_files {
-        let prov = MobileProvision::load_with_path(&provision_path)?;
-        signer.provisioning_files.push(prov.clone());
-    }
-
+    // Find the device first: never touch the account's certificates for a run that cannot install.
     let device = if args.register_and_install {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
@@ -146,6 +118,49 @@ pub async fn execute(args: SignArgs) -> Result<()> {
     } else {
         None
     };
+
+    let (mut signer, team_id_opt) = if let Some(ref pem_files) = args.pem_files {
+        let cert_identity = CertificateIdentity::new_with_paths(Some(pem_files.clone())).await?;
+
+        options.mode = SignerMode::Pem;
+        (Signer::new(Some(cert_identity), options), None)
+    } else if args.apple_id {
+        let session = get_authenticated_account().await?;
+        let team_id = teams(&session).await?;
+        let allow_reset = args.allow_cert_reset;
+        let mut on_reset = move || {
+            if allow_reset {
+                log::warn!("Certificate limit reached: revoking an existing certificate (--allow-cert-reset)");
+                println!("ORQ:cert-reset");
+            } else {
+                println!("ORQ:cert-limit");
+            }
+            allow_reset
+        };
+        let cert_identity = CertificateIdentity::new_with_session(
+            &session,
+            get_data_path(),
+            None,
+            &team_id,
+            false,
+            Some(&mut on_reset as &mut dyn FnMut() -> bool),
+        )
+        .await?;
+
+        options.mode = SignerMode::Pem;
+        (
+            Signer::new(Some(cert_identity), options),
+            Some((session, team_id)),
+        )
+    } else {
+        options.mode = SignerMode::Adhoc;
+        (Signer::new(None, options), None)
+    };
+
+    if let Some(provision_path) = args.provisioning_files {
+        let prov = MobileProvision::load_with_path(&provision_path)?;
+        signer.provisioning_files.push(prov.clone());
+    }
 
     if let Some((session, team_id)) = team_id_opt {
         signer

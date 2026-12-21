@@ -488,6 +488,12 @@ impl AnisetteClient {
     }
 }
 
+/// `state-<12 hex of SHA-256(client info)>.plist`: changes whenever the identity changes.
+pub fn state_file_name(client_info: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("state-{}.plist", &hex::encode(Sha256::digest(client_info.as_bytes()))[..12])
+}
+
 pub struct RemoteAnisetteProviderV3 {
     client_url: String,
     client: Option<AnisetteClient>,
@@ -525,7 +531,9 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
 
         fs::create_dir_all(&self.configuration_path)?;
 
-        let config_path = self.configuration_path.join("state.plist");
+        // One provisioning state per presented identity: a state provisioned under another
+        // identity makes Apple refuse the 2FA step (-22410, seen 20 Dec 2026).
+        let config_path = self.configuration_path.join(state_file_name(&client.client_info.client_info));
         if self.state.is_none() {
             self.state = Some(if let Ok(text) = plist::from_file(&config_path) {
                 text

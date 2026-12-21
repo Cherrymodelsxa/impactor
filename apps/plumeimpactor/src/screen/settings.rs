@@ -93,8 +93,15 @@ impl SettingsScreen {
             Message::SelectTeam(_, _) => Task::none(),
             Message::SelectLocale(_) => Task::none(),
             Message::ResetAnisetteData => {
-                let path = crate::defaults::get_data_path().join("state.plist");
-                let _ = std::fs::remove_file(path);
+                // state.plist (old builds) and state-<identity>.plist (one per identity).
+                if let Ok(entries) = std::fs::read_dir(crate::defaults::get_data_path()) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with("state") && name.ends_with(".plist") {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
                 Task::none()
             }
             _ => Task::none(),

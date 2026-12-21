@@ -162,6 +162,9 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         signer
             .register_bundle(&bundle, &session, &team_id, false)
             .await?;
+        if let Some(prov) = signer.provisioning_files.first() {
+            println!("ORQ:expires {}", prov.expiration_date().to_xml_format());
+        }
         signer.sign_bundle(&bundle).await?;
 
         if let Some(dev) = device {

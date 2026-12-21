@@ -148,6 +148,12 @@ async fn login(args: LoginArgs) -> Result<()> {
         use plume_core::auth::{TwoFactorAction, TwoFactorMethod};
 
         let can_use_sms = !req.trusted_phone_numbers.is_empty();
+        println!(
+            "ORQ:code {}{}",
+            if req.method == TwoFactorMethod::Sms { "sms" } else { "device" },
+            if can_use_sms && req.method != TwoFactorMethod::Sms { " sms-possible" } else { "" }
+        );
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
         match req.method {
             TwoFactorMethod::Sms => log::info!("Enter the code sent via SMS: "),
             TwoFactorMethod::Device if can_use_sms => {
@@ -221,6 +227,7 @@ async fn login(args: LoginArgs) -> Result<()> {
         .await?;
 
     log::info!("Successfully logged in and account saved.");
+    println!("ORQ:login-ok");
 
     Ok(())
 }
@@ -348,6 +355,9 @@ async fn list_accounts() -> Result<()> {
         };
 
         log::info!(" [{}] {} {}", account.first_name(), email, selected);
+        if !selected.is_empty() {
+            println!("ORQ:account {}", email);
+        }
     }
 
     Ok(())

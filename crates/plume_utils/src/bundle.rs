@@ -276,6 +276,10 @@ impl BundleType {
             "app" => Some(BundleType::App),
             "appex" => Some(BundleType::AppExtension),
             "framework" => Some(BundleType::Framework),
+            // Test bundles (e.g. WebDriverAgentRunner.xctest inside an .xctrunner app): iOS refuses to
+            // load an unsigned one ("Library Validation failed ... Team ID: none"). Signed like a
+            // framework: same certificate, no entitlements.
+            "xctest" => Some(BundleType::Framework),
             "dylib" => Some(BundleType::Dylib),
             _ => Some(BundleType::Unknown),
         }

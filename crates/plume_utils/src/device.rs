@@ -394,7 +394,8 @@ pub async fn get_device_for_id(device_id: &str) -> Result<Device, Error> {
         .get_devices()
         .await?
         .into_iter()
-        .find(|d| d.device_id.to_string() == device_id)
+        // Accept the device's UDID as well as its usbmux connection number.
+        .find(|d| d.udid == device_id || d.device_id.to_string() == device_id)
         .ok_or_else(|| Error::Other(format!("Device ID {device_id} not found")))?;
 
     Ok(Device::new(usbmuxd_device).await)

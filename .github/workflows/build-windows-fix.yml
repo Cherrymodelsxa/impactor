@@ -8,20 +8,25 @@ on:
 permissions:
   contents: read
 
+# Rust FIGÉ à 1.100.1 : avec 1.101.0 (22 déc. 2026), plumesign Windows (mingw) plante dès le lancement
+# (Segmentation fault, même sur --version). Ne pas remettre @stable sans essayer le binaire.
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - run: cargo test --locked -p plume_core --features tweaks auth::account
 
   build-windows:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: x86_64-pc-windows-gnu
 
       - name: Install mingw-w64

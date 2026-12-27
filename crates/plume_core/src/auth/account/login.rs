@@ -447,4 +447,55 @@ mod tests {
         assert_eq!(cpd.get("bootstrap").and_then(|v| v.as_string()), Some("true"));
         assert!(!anisette.to_plist(true, false, false).contains_key("capp"), "only the sign-in names it");
     }
+
+    // Identité présentée à Apple (omnisette, remote v3) : testée ici, omnisette ne se compile pas seul en test.
+    use omnisette::remote_anisette_v3::{is_refused_mac, state_file_name, use_legacy_state};
+    use omnisette::{CURRENT_MAC_CLIENT_INFO, LEGACY_MAC_CLIENT_INFO, forget_provisioning};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn dir(name: &str, files: &[&str]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("orq-identity-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        for f in files {
+            fs::write(d.join(state_file_name(f)), b"x").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn identity_refused_macs() {
+        assert!(is_refused_mac("<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"));
+        assert!(is_refused_mac("<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"));
+        assert!(!is_refused_mac(CURRENT_MAC_CLIENT_INFO));
+        assert!(!is_refused_mac(LEGACY_MAC_CLIENT_INFO));
+    }
+
+    #[test]
+    fn identity_current_mac_is_not_iloaders() {
+        assert!(CURRENT_MAC_CLIENT_INFO.contains("<Mac OS X;26.6;25F84>"));
+        assert_ne!(state_file_name(CURRENT_MAC_CLIENT_INFO), state_file_name(LEGACY_MAC_CLIENT_INFO));
+    }
+
+    #[test]
+    fn identity_legacy_state_kept_for_a_saved_session_only() {
+        let legacy = dir("legacy", &[LEGACY_MAC_CLIENT_INFO]);
+        assert!(use_legacy_state(true, false, &legacy));
+        assert!(!use_legacy_state(true, true, &legacy), "new sign-in: never the legacy Mac");
+        assert!(!use_legacy_state(false, false, &legacy), "the server's own Mac is kept");
+        let both = dir("both", &[LEGACY_MAC_CLIENT_INFO, CURRENT_MAC_CLIENT_INFO]);
+        assert!(!use_legacy_state(true, false, &both), "the current Mac has signed in since");
+        assert!(!use_legacy_state(true, false, &dir("none", &[])));
+    }
+
+    #[test]
+    fn identity_forget_provisioning_removes_states_only() {
+        let d = dir("forget", &[LEGACY_MAC_CLIENT_INFO, CURRENT_MAC_CLIENT_INFO]);
+        fs::write(d.join("accounts.json"), b"{}").unwrap();
+        let config = AnisetteConfiguration::default().set_configuration_path(d.clone());
+        assert_eq!(forget_provisioning(&config).unwrap(), 2);
+        assert!(d.join("accounts.json").exists());
+        assert_eq!(forget_provisioning(&config).unwrap(), 0);
+    }
 }

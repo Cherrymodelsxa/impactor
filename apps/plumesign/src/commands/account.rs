@@ -204,7 +204,10 @@ async fn login(args: LoginArgs) -> Result<()> {
         std::result::Result::Ok(TwoFactorAction::SubmitCode(input.to_string()))
     };
 
-    let anisette_config = AnisetteConfiguration::default().set_configuration_path(get_data_path());
+    // A new sign-in: the current Mac, never the identity of a session saved by orq-sign 0.1.1.
+    let anisette_config = AnisetteConfiguration::default()
+        .set_configuration_path(get_data_path())
+        .set_fresh_identity(true);
 
     let username = if let Some(user) = args.username {
         user

@@ -43,14 +43,76 @@ macro_rules! plist_get_string {
     }};
 }
 
+/// Since 25 Dec 2026 Apple answers `init` with -20970 ("Your account information was entered
+/// incorrectly") when the sign-in names no app, before it looks at the account or the password. Any
+/// name will do (SideInstaller's measurements); Xcode is the app whose token is asked for afterwards.
+const CLIENT_APP_NAME: &str = "Xcode";
+
+/// Since about 20 Dec 2026 Apple refuses most new anisette identities at `init` with -29004 ("This
+/// action could not be completed due to possible environment mismatch"), about eleven in twelve on
+/// 25 Dec. The answer belongs to the identity: a new one is provisioned and the sign-in starts again.
+/// Refused tries don't count towards the account's lock (SideInstaller, 14 of 14).
+const IDENTITY_REFUSED: i64 = -29004;
+const MAX_IDENTITIES: u32 = 30;
+
+/// The `cpd` of the two sign-in requests (`init`, `complete`): the anisette data, naming the app.
+fn login_cpd(anisette: &AnisetteData) -> Dictionary {
+    let mut cpd = anisette.to_plist(true, false, false);
+    cpd.insert("capp".to_string(), Value::String(CLIENT_APP_NAME.to_string()));
+    cpd
+}
+
+fn identity_refused(err: &Error) -> bool {
+    matches!(err, Error::AuthSrpWithMessage(code, _) if *code == IDENTITY_REFUSED)
+}
+
+/// Run `attempt` again with a new anisette identity each time Apple refuses one (`forget` drops it,
+/// never kept), up to `max` identities. Any other answer, success or error, ends it at once.
+async fn with_new_identities<T, A, Fut, F>(max: u32, mut attempt: A, mut forget: F) -> Result<T, Error>
+where
+    A: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>>,
+    F: FnMut() -> Result<(), Error>,
+{
+    let mut n = 1;
+    loop {
+        match attempt(n).await {
+            Err(err) if identity_refused(&err) => {
+                forget()?;
+                if n >= max {
+                    return Err(err);
+                }
+                log::warn!("Apple refused anisette identity {n}/{max} (-29004), provisioning a new one");
+                n += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 impl Account {
     pub async fn login(
         appleid_closure: impl Fn() -> Result<(String, String), String>,
         tfa_closure: impl Fn(TwoFactorRequest) -> Result<TwoFactorAction, String>,
         config: AnisetteConfiguration,
     ) -> Result<Account, Error> {
-        let anisette = AnisetteData::new(config).await?;
-        Account::login_with_anisette(appleid_closure, tfa_closure, anisette).await
+        let appleid_closure = &appleid_closure;
+        let tfa_closure = &tfa_closure;
+        with_new_identities(
+            MAX_IDENTITIES,
+            |_| {
+                let config = config.clone();
+                async move {
+                    let anisette = AnisetteData::new(config).await?;
+                    Account::login_with_anisette(appleid_closure, tfa_closure, anisette).await
+                }
+            },
+            || {
+                omnisette::forget_provisioning(&config)?;
+                Ok(())
+            },
+        )
+        .await
     }
 
     pub async fn login_with_anisette<
@@ -174,7 +236,7 @@ impl Account {
         };
         let init_body = InitRequestBody {
             a_pub: plist::Value::Data(a_pub),
-            cpd: anisette.to_plist(true, false, false),
+            cpd: login_cpd(&anisette),
             operation: "init".to_string(),
             ps: vec!["s2k".to_string(), "s2k_fo".to_string()],
             username: username_for_spd.clone(),
@@ -221,7 +283,7 @@ impl Account {
         let challenge_body = ChallengeRequestBody {
             m: plist::Value::Data(verifier.proof().to_vec()),
             c: c.to_string(),
-            cpd: anisette.to_plist(true, false, false),
+            cpd: login_cpd(&anisette),
             operation: "complete".to_string(),
             username: username_for_spd.clone(),
         };
@@ -297,5 +359,92 @@ impl Account {
             *locked = locked.refresh().await.unwrap();
         }
         locked.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    fn refused() -> Error {
+        Error::AuthSrpWithMessage(
+            IDENTITY_REFUSED,
+            "This action could not be completed due to possible environment mismatch.".to_string(),
+        )
+    }
+
+    fn run<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Runtime::new().unwrap().block_on(fut)
+    }
+
+    #[test]
+    fn a_refused_identity_gives_way_to_a_new_one() {
+        let forgotten = Cell::new(0);
+        let out = run(with_new_identities(
+            MAX_IDENTITIES,
+            |n| async move { if n < 4 { Err(refused()) } else { Ok(n) } },
+            || {
+                forgotten.set(forgotten.get() + 1);
+                Ok(())
+            },
+        ));
+        assert_eq!(out.unwrap(), 4);
+        assert_eq!(forgotten.get(), 3);
+    }
+
+    #[test]
+    fn gives_up_after_the_last_identity_and_keeps_none() {
+        let (tries, forgotten) = (Cell::new(0), Cell::new(0));
+        let out: Result<(), Error> = run(with_new_identities(
+            5,
+            |n| {
+                tries.set(n);
+                async { Err(refused()) }
+            },
+            || {
+                forgotten.set(forgotten.get() + 1);
+                Ok(())
+            },
+        ));
+        assert!(identity_refused(&out.unwrap_err()));
+        assert_eq!((tries.get(), forgotten.get()), (5, 5));
+    }
+
+    #[test]
+    fn another_answer_ends_at_once() {
+        let forgotten = Cell::new(0);
+        let out: Result<(), Error> = run(with_new_identities(
+            MAX_IDENTITIES,
+            |_| async {
+                Err(Error::AuthSrpWithMessage(-22406, "Your Apple Account or password was incorrect.".into()))
+            },
+            || {
+                forgotten.set(forgotten.get() + 1);
+                Ok(())
+            },
+        ));
+        assert!(matches!(out, Err(Error::AuthSrpWithMessage(-22406, _))));
+        assert_eq!(forgotten.get(), 0, "an accepted identity is kept");
+    }
+
+    #[test]
+    fn the_sign_in_names_its_app() {
+        let anisette = AnisetteData {
+            base_headers: HashMap::from([
+                ("X-Apple-I-MD".to_string(), "otp".to_string()),
+                ("X-Mme-Client-Info".to_string(), "<Mac> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".to_string()),
+            ]),
+            user_agent: "ua".to_string(),
+            generated_at: SystemTime::now(),
+            config: AnisetteConfiguration::default(),
+        };
+        let cpd = login_cpd(&anisette);
+        assert_eq!(cpd.get("capp").and_then(|v| v.as_string()), Some("Xcode"));
+        assert_eq!(cpd.get("X-Apple-I-MD").and_then(|v| v.as_string()), Some("otp"));
+        assert_eq!(cpd.get("bootstrap").and_then(|v| v.as_string()), Some("true"));
+        assert!(!anisette.to_plist(true, false, false).contains_key("capp"), "only the sign-in names it");
     }
 }

@@ -59,11 +59,36 @@ pub const DEFAULT_ANISETTE_URL: &str = "https://ani.f1sh.me/";
 
 pub const DEFAULT_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";
 
-/// Presented instead of a refused Mac from a remote anisette server (iloader's identity).
-/// Keep the OS written "Mac OS X": Apple's SRP login answers 503 to "macOS".
+/// Presented instead of a refused Mac from a remote anisette server. Keep the OS written "Mac OS X":
+/// Apple's SRP login answers 503 to "macOS". SideStore's Mac, as SideInstaller presents it: since
+/// 25 Dec 2026 iloader's Mac (`LEGACY_MAC_CLIENT_INFO`) gets -29004 on every new identity, this one
+/// signs in (SideInstaller 2.7.1, vendor/isideload README).
 pub const CURRENT_MAC_CLIENT_INFO: &str =
+    "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const CURRENT_MAC_USER_AGENT: &str = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)";
+
+/// The Mac presented until orq-sign 0.1.1. Kept only for an anisette state provisioned under it: the
+/// session token saved with it keeps working with it, and with no other identity.
+pub const LEGACY_MAC_CLIENT_INFO: &str =
     "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-pub const CURRENT_MAC_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+pub const LEGACY_MAC_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+
+/// Forget every remote anisette identity of this configuration (`state-*.plist`): the next request
+/// provisions a new one. Called when Apple refuses an identity (-29004), and before a new sign-in.
+pub fn forget_provisioning(configuration: &AnisetteConfiguration) -> std::io::Result<usize> {
+    let mut removed = 0;
+    let Ok(entries) = std::fs::read_dir(&configuration.configuration_path) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("state-") && name.ends_with(".plist") {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
 
 #[derive(Clone, Debug)]
 pub struct AnisetteConfiguration {
@@ -71,6 +96,8 @@ pub struct AnisetteConfiguration {
     anisette_url_v3: String,
     configuration_path: PathBuf,
     macos_serial: String,
+    /// A new sign-in: never fall back on the legacy identity's saved state.
+    fresh_identity: bool,
 }
 
 impl Default for AnisetteConfiguration {
@@ -86,7 +113,13 @@ impl AnisetteConfiguration {
             anisette_url_v3: DEFAULT_ANISETTE_URL_V3.to_string(),
             configuration_path: PathBuf::new(),
             macos_serial: "0".to_string(),
+            fresh_identity: false,
         }
+    }
+
+    pub fn set_fresh_identity(mut self, fresh_identity: bool) -> AnisetteConfiguration {
+        self.fresh_identity = fresh_identity;
+        self
     }
 
     pub fn anisette_url(&self) -> &String {
@@ -156,7 +189,8 @@ impl AnisetteHeaders {
                 configuration.anisette_url_v3,
                 configuration.configuration_path.clone(),
                 configuration.macos_serial.clone(),
-            ),
+            )
+            .fresh_identity(configuration.fresh_identity),
         )));
     }
 

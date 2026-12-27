@@ -18,8 +18,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
 use crate::{
-    AnisetteError, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT,
-    anisette_headers_provider::AnisetteHeadersProvider,
+    AnisetteError, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, LEGACY_MAC_CLIENT_INFO,
+    LEGACY_MAC_USER_AGENT, anisette_headers_provider::AnisetteHeadersProvider,
 };
 
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
@@ -130,6 +130,8 @@ impl AnisetteState {
 pub struct AnisetteClient {
     client_info: AnisetteClientInfo,
     url: String,
+    /// The server's Mac was refused and replaced by `CURRENT_MAC_CLIENT_INFO`.
+    swapped: bool,
 }
 
 #[derive(Serialize)]
@@ -213,7 +215,8 @@ impl AnisetteClient {
             .await?
             .json::<AnisetteClientInfo>()
             .await?;
-        if is_refused_mac(&client_info.client_info) {
+        let swapped = is_refused_mac(&client_info.client_info);
+        if swapped {
             debug!(
                 "Anisette server reports {}, presenting a current Mac instead",
                 client_info.client_info
@@ -223,7 +226,7 @@ impl AnisetteClient {
                 user_agent: CURRENT_MAC_USER_AGENT.to_string(),
             };
         }
-        Ok(AnisetteClient { client_info, url })
+        Ok(AnisetteClient { client_info, url, swapped })
     }
 
     fn build_apple_request(
@@ -500,6 +503,16 @@ pub struct RemoteAnisetteProviderV3 {
     pub state: Option<AnisetteState>,
     configuration_path: PathBuf,
     serial: String,
+    fresh: bool,
+}
+
+/// Keep the Mac of orq-sign 0.1.1 for a state provisioned under it (the session token saved with it
+/// works with that identity only), unless this is a new sign-in or the current Mac has a state already.
+fn use_legacy_state(swapped: bool, fresh: bool, dir: &std::path::Path) -> bool {
+    swapped
+        && !fresh
+        && !dir.join(state_file_name(CURRENT_MAC_CLIENT_INFO)).exists()
+        && dir.join(state_file_name(LEGACY_MAC_CLIENT_INFO)).exists()
 }
 
 impl RemoteAnisetteProviderV3 {
@@ -514,7 +527,14 @@ impl RemoteAnisetteProviderV3 {
             state: None,
             configuration_path,
             serial,
+            fresh: false,
         }
+    }
+
+    /// A new sign-in: never fall back on the legacy identity's state.
+    pub fn fresh_identity(mut self, fresh: bool) -> RemoteAnisetteProviderV3 {
+        self.fresh = fresh;
+        self
     }
 }
 
@@ -525,7 +545,15 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         _skip_provisioning: bool,
     ) -> Result<HashMap<String, String>, AnisetteError> {
         if self.client.is_none() {
-            self.client = Some(AnisetteClient::new(self.client_url.clone()).await?);
+            let mut client = AnisetteClient::new(self.client_url.clone()).await?;
+            if use_legacy_state(client.swapped, self.fresh, &self.configuration_path) {
+                debug!("Keeping the identity of a saved session: {}", LEGACY_MAC_CLIENT_INFO);
+                client.client_info = AnisetteClientInfo {
+                    client_info: LEGACY_MAC_CLIENT_INFO.to_string(),
+                    user_agent: LEGACY_MAC_USER_AGENT.to_string(),
+                };
+            }
+            self.client = Some(client);
         }
         let client = self.client.as_ref().unwrap();
 
@@ -561,6 +589,58 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             }
         };
         Ok(data.get_headers(self.serial.clone()))
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    fn dir(name: &str, files: &[&str]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("orq-identity-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        for f in files {
+            fs::write(d.join(state_file_name(f)), b"x").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn identity_refused_macs() {
+        assert!(is_refused_mac("<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"));
+        assert!(is_refused_mac("<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"));
+        assert!(!is_refused_mac(CURRENT_MAC_CLIENT_INFO));
+        assert!(!is_refused_mac(LEGACY_MAC_CLIENT_INFO));
+    }
+
+    #[test]
+    fn identity_current_mac_is_not_iloaders() {
+        assert_ne!(CURRENT_MAC_CLIENT_INFO, LEGACY_MAC_CLIENT_INFO);
+        assert!(CURRENT_MAC_CLIENT_INFO.contains("<Mac OS X;26.6;25F84>"));
+        assert_ne!(state_file_name(CURRENT_MAC_CLIENT_INFO), state_file_name(LEGACY_MAC_CLIENT_INFO));
+    }
+
+    #[test]
+    fn identity_legacy_state_kept_for_a_saved_session_only() {
+        let legacy = dir("legacy", &[LEGACY_MAC_CLIENT_INFO]);
+        assert!(use_legacy_state(true, false, &legacy));
+        assert!(!use_legacy_state(true, true, &legacy), "new sign-in: never the legacy Mac");
+        assert!(!use_legacy_state(false, false, &legacy), "the server's own Mac is kept");
+        let both = dir("both", &[LEGACY_MAC_CLIENT_INFO, CURRENT_MAC_CLIENT_INFO]);
+        assert!(!use_legacy_state(true, false, &both), "the current Mac has signed in since");
+        let none = dir("none", &[]);
+        assert!(!use_legacy_state(true, false, &none));
+    }
+
+    #[test]
+    fn identity_forget_provisioning_removes_states_only() {
+        let d = dir("forget", &[LEGACY_MAC_CLIENT_INFO, CURRENT_MAC_CLIENT_INFO]);
+        fs::write(d.join("accounts.json"), b"{}").unwrap();
+        let config = crate::AnisetteConfiguration::default().set_configuration_path(d.clone());
+        assert_eq!(crate::forget_provisioning(&config).unwrap(), 2);
+        assert!(d.join("accounts.json").exists());
+        assert_eq!(crate::forget_provisioning(&config).unwrap(), 0);
     }
 }
 
